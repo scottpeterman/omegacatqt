@@ -1,0 +1,82 @@
+# .github/workflows/release.yml
+#
+# Windows only for now: builds the OmegaCat zip on the same windows-2022
+# runner and toolchain as the omegasshqt and omegamaps release jobs, so the
+# Qt, MSVC runtime and DirectX DLLs that windeployqt deploys match theirs and
+# the Store suite build (build-omega-msix.ps1) can merge all three.
+#
+#   Windows  scripts\bundle-windows.bat --version <ver> --zip
+#            dist\omegacat-<ver>-windows-x64.zip   (artifact "windows")
+#
+# <ver> comes from project(VERSION) in CMakeLists.txt.
+#
+# Trigger: workflow_dispatch only -- artifacts, no GitHub release.
+#   gh workflow run release.yml --ref main
+
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QT_VERSION: "6.10.3"
+  GO_VERSION: "1.25"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^project(omegacat VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          [[ -n "$version" ]] || { echo "::error::no project(VERSION) in CMakeLists.txt"; exit 1; }
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "omegacat ${version}"
+
+  windows:
+    needs: meta
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      # vcvars64: cl.exe on PATH and VCToolsRedistDir set; bundle-windows.bat
+      # checks both. cgo needs the runner's mingw-w64 gcc as well.
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Toolchain
+        shell: cmd
+        run: |
+          where gcc || (echo ::error::no mingw gcc on PATH for cgo & exit /b 1)
+          gcc -dumpmachine
+          go version
+      # gen-third-party-notices.py --check inside the bundle script runs go list.
+      - name: Go modules
+        run: go mod download
+      - name: Build zip
+        shell: cmd
+        run: call scripts\bundle-windows.bat --qt "%QT_ROOT_DIR%" --version ${{ needs.meta.outputs.version }} --zip
+      - name: Runtime versions
+        shell: pwsh
+        run: Get-ChildItem dist\omegacat -Include vcruntime140.dll,vcruntime140_1.dll,msvcp140.dll,dxcompiler.dll,dxil.dll,icuuc.dll -Recurse | Format-Table Name, @{n='Version';e={$_.VersionInfo.FileVersion}}, Length -AutoSize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/omegacat-*-windows-x64.zip
+          if-no-files-found: error
